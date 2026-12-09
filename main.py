@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: MIT
-# v2 hybrid: per-cell bidirectional BFS + packed-bitset BFS, chosen per
-# maze by a bounded backward probe from E (<=120 cells). Probe resolves
+# v3: per-cell bidirectional BFS + packed-bitset BFS, chosen per maze
+# by a bounded backward probe from E (<=120 cells). Probe resolves
 # pockets/unreachable/short answers outright; its depth D at the budget
 # hit measures frontier width: D<=35 -> bitset wins, else per-cell.
-# Mazes <300 cells go straight to per-cell. (Readable original: var_i.py)
-# Measured (local Python 3.12, median, net of null entry): dev total 21.4 ms
-# vs v1 24.6 ms (0.87x); p1-practice 15.4 ms vs 20.7 ms (0.75x); mixed
-# 64x120 23.4 ms vs 38.8 ms (0.60x). Solve-only p1 9.8 ms vs v1 17.1 ms.
+# Mazes <300 cells go straight to per-cell. Bitset BFS keeps only the
+# unvisited-open set U (no V, no ~V per layer; S cleared from U up
+# front), and the bitset is built from the probe's SN bytes (walls
+# packed, then inverted), so the OP translate is gone.
+# Measured (local Python 3.12, best-of-21 in-process solve totals):
+# dev 7.4 ms vs v2 8.8 ms (0.84x); p1-practice 7.2 ms vs 8.6 ms
+# (0.84x); mixed-64x120 12.3 ms vs 15.8 ms (0.78x). (Readable
+# original of the v2 hybrid: var_i.py; v3 tuning: var_n.py)
 import os
 
 DT = bytes.maketrans(b"#.SE", b"\xff\x00\x00\x00")
-OP = bytes.maketrans(b"#.SE", b"\x00\x01\x01\x01")
 SN = bytes.maketrans(b"#.SE", b"\x01\x00\x00\x00")
 PK = None
 
@@ -42,22 +45,25 @@ def _pk(x, nbits):
 
 
 def _bf(G, s, e, W):
+    # U = open cells not yet reached. S is cleared up front so a later
+    # layer can never re-enter it; N is always a subset of U, so U ^= N
+    # removes exactly the newly reached cells, no ~V needed.
     F = 1 << s
-    V = F
+    U = G ^ F
     b = 1 << e
     d = 0
     while F:
         d += 1
-        N = ((F << 1) | (F >> 1) | (F << W) | (F >> W)) & G & ~V
+        N = ((F << 1) | (F >> 1) | (F << W) | (F >> W)) & U
         if N & b:
             return d
-        V |= N
+        U ^= N
         F = N
     return -1
 
 
-def _pb(raw, s, e, W):
-    seen = bytearray(raw.translate(SN))
+def _pb(sn, s, e, W):
+    seen = bytearray(sn)
     seen[e] = 2
     q = [e]
     n = 1
@@ -205,11 +211,12 @@ def solve(rows, R, C):
         return -1
     if R * C < 300:
         return _cs(list(raw.translate(DT)), s, e, W)
-    r, d = _pb(raw, s, e, W)
+    sn = raw.translate(SN)
+    r, d = _pb(sn, s, e, W)
     if r is not None:
         return r
     if d <= 35:
-        return _bf(_pk(int.from_bytes(raw.translate(OP), "little"), n), s, e, W)
+        return _bf(((1 << n) - 1) ^ _pk(int.from_bytes(sn, "little"), n), s, e, W)
     return _cs(list(raw.translate(DT)), s, e, W)
 
 

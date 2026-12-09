@@ -1,145 +1,224 @@
 # SPDX-License-Identifier: MIT
-"""Fastest exact shortest-path solver for batches of grid mazes.
-
-Reads the single batch file from /input (MAKEFUN_INPUT_DIR) and writes one
-answer per maze to /output (MAKEFUN_OUTPUT_DIR).
-
-Algorithm: bidirectional breadth-first search on a flat, wall-padded grid.
-Both searches share ONE distance array with sign encoding: a positive value
-d+1 means "reached from S in d steps", a negative value -(d+1) means
-"reached from E in d steps", 0 means unvisited.  Each layer the smaller
-frontier expands, so walled-off pockets (e.g. an E boxed into a tiny pocket
-in an otherwise open maze) cost almost nothing, while open grids cost about
-half the cells of a one-directional BFS.  The grid is a bytearray padded
-with '#' so neighbours need no bounds checks, and the whole input is parsed
-with one C-level bytes.split().
-
-Stdlib only (os), deterministic, no network.
-"""
-
-
+# v2 hybrid: per-cell bidirectional BFS + packed-bitset BFS, chosen per
+# maze by a bounded backward probe from E (<=120 cells). Probe resolves
+# pockets/unreachable/short answers outright; its depth D at the budget
+# hit measures frontier width: D<=35 -> bitset wins, else per-cell.
+# Mazes <300 cells go straight to per-cell. (Readable original: var_i.py)
+# Measured (local Python 3.12, median, net of null entry): dev total 21.4 ms
+# vs v1 24.6 ms (0.87x); p1-practice 15.4 ms vs 20.7 ms (0.75x); mixed
+# 64x120 23.4 ms vs 38.8 ms (0.60x). Solve-only p1 9.8 ms vs v1 17.1 ms.
 import os
 
+DT = bytes.maketrans(b"#.SE", b"\xff\x00\x00\x00")
+OP = bytes.maketrans(b"#.SE", b"\x00\x01\x01\x01")
+SN = bytes.maketrans(b"#.SE", b"\x01\x00\x00\x00")
+PK = None
 
-def solve(rows, R, C):
-    W = C + 2
-    n = (R + 2) * W
-    g = bytearray(b"#") * n
-    s = -1
-    e = -1
-    o = W + 1
-    for r in range(R):
-        row = rows[r]
-        g[o:o + C] = row
-        j = row.find(83)  # 'S'
-        if j >= 0:
-            s = o + j
-        j = row.find(69)  # 'E'
-        if j >= 0:
-            e = o + j
-        o += W
-    dist = [0] * n
-    dist[s] = 1
-    dist[e] = -1
+
+def _gp():
+    global PK
+    if PK is None:
+        P = []
+        for j in range(14):
+            g = 2 ** (j + 1)
+            u = (1 << (g // 2)) - 1
+            l, h = u, ((1 << g) - 1) ^ u
+            b = 8 * g
+            while b < 119072:
+                l |= l << b
+                h |= h << b
+                b *= 2
+            P.append((7 * g // 2, l, h))
+        PK = P
+    return PK
+
+
+def _pk(x, nbits):
+    P = _gp()
+    for j in range((nbits - 1).bit_length()):
+        sh, l, h = P[j]
+        x = (x & l) | ((x >> sh) & h)
+    return x
+
+
+def _bf(G, s, e, W):
+    F = 1 << s
+    V = F
+    b = 1 << e
+    d = 0
+    while F:
+        d += 1
+        N = ((F << 1) | (F >> 1) | (F << W) | (F >> W)) & G & ~V
+        if N & b:
+            return d
+        V |= N
+        F = N
+    return -1
+
+
+def _pb(raw, s, e, W):
+    seen = bytearray(raw.translate(SN))
+    seen[e] = 2
+    q = [e]
+    n = 1
+    d = 0
+    while q:
+        d += 1
+        nxt = []
+        ap = nxt.append
+        for u in q:
+            v = u - 1
+            if seen[v] == 0:
+                if v == s:
+                    return d, d
+                seen[v] = 2
+                ap(v)
+                n += 1
+                if n > 120:
+                    return None, d
+            v = u + 1
+            if seen[v] == 0:
+                if v == s:
+                    return d, d
+                seen[v] = 2
+                ap(v)
+                n += 1
+                if n > 120:
+                    return None, d
+            v = u - W
+            if seen[v] == 0:
+                if v == s:
+                    return d, d
+                seen[v] = 2
+                ap(v)
+                n += 1
+                if n > 120:
+                    return None, d
+            v = u + W
+            if seen[v] == 0:
+                if v == s:
+                    return d, d
+                seen[v] = 2
+                ap(v)
+                n += 1
+                if n > 120:
+                    return None, d
+        q = nxt
+    return -1, d
+
+
+def _cs(dist, s, e, W):
+    dist[s] = 257
+    dist[e] = -257
     qf = [s]
     qb = [e]
+    nf = []
+    nb = []
     df = 0
     db = 0
     while qf and qb:
         if len(qf) <= len(qb):
             df += 1
-            nd = df
-            enc = nd + 1
-            nxt = []
-            ap = nxt.append
+            enc = 257 + df
+            ap = nf.append
             for u in qf:
                 v = u - 1
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t < 0:
-                    return nd - t - 1
+                    dist[v] = enc
+                    ap(v)
+                elif t < -255:
+                    return df - t - 257
                 v = u + 1
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t < 0:
-                    return nd - t - 1
+                    dist[v] = enc
+                    ap(v)
+                elif t < -255:
+                    return df - t - 257
                 v = u - W
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t < 0:
-                    return nd - t - 1
+                    dist[v] = enc
+                    ap(v)
+                elif t < -255:
+                    return df - t - 257
                 v = u + W
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t < 0:
-                    return nd - t - 1
-            qf = nxt
+                    dist[v] = enc
+                    ap(v)
+                elif t < -255:
+                    return df - t - 257
+            qf, nf = nf, qf
+            nf.clear()
         else:
             db += 1
-            nd = db
-            enc = -nd - 1
-            nxt = []
-            ap = nxt.append
+            enc = -257 - db
+            ap = nb.append
             for u in qb:
                 v = u - 1
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t > 0:
-                    return nd + t - 1
+                    dist[v] = enc
+                    ap(v)
+                elif t > 255:
+                    return db + t - 257
                 v = u + 1
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t > 0:
-                    return nd + t - 1
+                    dist[v] = enc
+                    ap(v)
+                elif t > 255:
+                    return db + t - 257
                 v = u - W
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t > 0:
-                    return nd + t - 1
+                    dist[v] = enc
+                    ap(v)
+                elif t > 255:
+                    return db + t - 257
                 v = u + W
                 t = dist[v]
                 if t == 0:
-                    if g[v] != 35:
-                        dist[v] = enc
-                        ap(v)
-                elif t > 0:
-                    return nd + t - 1
-            qb = nxt
+                    dist[v] = enc
+                    ap(v)
+                elif t > 255:
+                    return db + t - 257
+            qb, nb = nb, qb
+            nb.clear()
     return -1
+
+
+def solve(rows, R, C):
+    W = C + 2
+    n = (R + 2) * W
+    top = b"#" * W
+    raw = top + b"#" + b"##".join(rows) + b"#" + top
+    s = raw.find(83)
+    e = raw.find(69)
+    if s + 1 == e or s - 1 == e or s + W == e or s - W == e:
+        return 1
+    if raw[s - 1] == 35 and raw[s + 1] == 35 and raw[s - W] == 35 and raw[s + W] == 35:
+        return -1
+    if raw[e - 1] == 35 and raw[e + 1] == 35 and raw[e - W] == 35 and raw[e + W] == 35:
+        return -1
+    if R * C < 300:
+        return _cs(list(raw.translate(DT)), s, e, W)
+    r, d = _pb(raw, s, e, W)
+    if r is not None:
+        return r
+    if d <= 35:
+        return _bf(_pk(int.from_bytes(raw.translate(OP), "little"), n), s, e, W)
+    return _cs(list(raw.translate(DT)), s, e, W)
 
 
 def main():
     idir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     odir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = os.listdir(idir)
-    name = None
-    for nm in names:
-        if nm.endswith(".in"):
-            name = nm
-            break
-    if name is None:
-        name = names[0]
+    ns = os.listdir(idir)
+    ins = [x for x in ns if x.endswith(".in")]
+    name = ins[0] if ins else ns[0]
     with open(os.path.join(idir, name), "rb") as f:
         data = f.read()
     toks = data.split()
